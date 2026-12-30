@@ -3,15 +3,23 @@ import time
 import json
 import gspread
 import keyboard
-import subprocess
 import numpy as np
 import pyautogui as gui
-from os.path import isfile, abspath
+from pathlib import Path
+from os.path import isfile
+from datetime import datetime
 from playsound3 import playsound as ps
 from gspread.utils import rowcol_to_a1 as a1
 from gspread.utils import ValueRenderOption, ValueInputOption
 
 from fast_match import FastImageFinderParallel as fifp
+
+KEYS = {
+    "num 2" : 80,
+    "num 5" : 76,
+    "num 6" : 77,
+    "num 9" : 73
+}
 
 region_offset = {
     "M" : 0,
@@ -24,28 +32,31 @@ region_offset = {
     "Z" : 7,
 }
 
-region_name = {
-    0 : "M",
-    1 : "L",
-    2 : "I",
-    3 : "S",
-    4 : "F",
-    5 : "N",
-    6 : "K",
-    7 : "Z",
-}
+region_name = {v: k for k, v in region_offset.items()}
 
-url_region: int = 0
-outcrop_screenshot_list: dict[int, ] = {}
-leyline_screenshot_list: dict[int, ] = {}
-outcrop_finders: list[fifp] = []
-leyline_finders: list[fifp] = []
+MAX_WORKERS = 20
+DEBUG = True
 
-def clamp(n:float, minimum:float, maximum:float):
+current_region: int = 0
+screenshot_list: dict[int, ] = {}
+screenshot_list: dict[int, ] = {}
+template_finders: list[fifp] = []
+template_finders: list[fifp] = []
+
+def clamp(n: float, minimum: float, maximum: float):
     return min(max(n, minimum), maximum)
 
-def play(filename:str):
+def play(filename: str):
     ps(filename, block=False)
+
+def save_debug_screenshot(screenshot, filename: str, timestamp: datetime):
+    timestamp = timestamp.strftime("%Y%m%d_%H%M%S")
+
+    debug_dir = Path("debug")
+    debug_dir.mkdir(exist_ok=True)
+
+    path = debug_dir / f"{timestamp}_{filename}.png"
+    screenshot.save(path)
 
 def connect_to_sheets():
     if not isfile("key.json"):
@@ -63,13 +74,9 @@ def connect_to_sheets():
     print("The sheet ID in the config is not valid with your account.")
     exit(1)
 
-def setup_outcrop_finders():
+def setup_template_finders():
     for n in region_offset.keys():
-        outcrop_finders.append(fifp(glob.glob("./outcrops/" + n + "*.png"), threshold=0.915))
-
-def setup_leyline_finders():
-    for n in region_offset.keys():
-        leyline_finders.append(fifp(glob.glob("./leylines_specific/" + n + "*.png"), threshold=0.9))
+        template_finders.append(fifp(glob.glob("./outcrops/" + n + "*.png") + glob.glob("./leylines_specific/" + n + "*.png"), threshold=0.915, max_workers=MAX_WORKERS, DEBUG=DEBUG))
 
 def read_config():
     with open("config.json") as file:
@@ -77,29 +84,33 @@ def read_config():
         return config
 
 def switch_nation():
-    global url_region
-    url_region = (url_region + 1) % (max(region_offset.values()) + 1)
-    play("./sounds/" + region_name[url_region] + ".wav")
+    global current_region
+    current_region = (current_region + 1) % (max(region_offset.values()) + 1)
+    play("./sounds/" + region_name[current_region] + ".wav")
 
 def calc():
-    outcrop_results: list[str] = []
-    leyline_results: list[str] = []
+    timestamp = datetime.now()
+    template_results: list[str] = []
     for i, n in region_name.items():
-        if i in outcrop_screenshot_list or i in leyline_screenshot_list:
+        if i in screenshot_list or i in screenshot_list:
             play("./sounds/" + n + ".wav")
-        if i in outcrop_screenshot_list:
-            for s in outcrop_screenshot_list[i]:
-                outcrop_results.extend(outcrop_finders[i].find_matches(s))
-        if i in leyline_screenshot_list:
-            for s in leyline_screenshot_list[i]:
-                leyline_results.extend(leyline_finders[i].find_matches(s))
+        if i in screenshot_list:
+            for j, s in enumerate(screenshot_list[i]):
+                res, annotated = template_finders[i].find_matches(s)
+                template_results.extend(res)
+                if DEBUG:
+                    if annotated is not None:
+                        save_debug_screenshot(annotated, "A_" + n + "_" + chr(ord('a') + j), timestamp)
+                    save_debug_screenshot(s, "O_" + n + "_" + chr(ord('a') + j), timestamp)
                 
     play("./shoot.wav")
     
     updates: dict[tuple[int, int], (str, int)] = {}
     
-    for f in outcrop_results:
-        name = f.removeprefix("./outcrops\\")
+    outcrop_results = [f.removeprefix("./outcrops\\") for f in template_results if f.startswith("./outcrops\\")]
+    leyline_results = [f.removeprefix("./leylines_specific\\") for f in template_results if f.startswith("./leylines_specific\\")]
+    
+    for name in outcrop_results:
         section_end = name.index("_")
         index = int("".join(filter(str.isdigit, name[section_end + 1:name.index(".")])))
         section = int(name[1:section_end:]) - 1
@@ -108,8 +119,7 @@ def calc():
         col = (sum(config[region][:section])) + index
         updates[(row, col)] = "1"
         
-    for f in leyline_results:
-        name = f.removeprefix("./leylines_specific\\")
+    for name in leyline_results:
         index = int("".join(filter(str.isdigit, name[:name.index(".")])))
         region = name[0]
         row = (region_offset[region] + 1) * 3
@@ -134,31 +144,22 @@ def calc():
     
     play("./success.wav")
     
-    subprocess.run(abspath(config["leyline_autofill_file_location"]), cwd=abspath(config["leyline_autofill_file_location"] + "/.."))
-            
-def find_outcrops():
-    global url_region
-    if not url_region in outcrop_screenshot_list:
-        outcrop_screenshot_list[url_region] = []
-    outcrop_screenshot_list[url_region].append(gui.screenshot())
-    play("./shoot.wav")
+    #subprocess.run(abspath(config["leyline_autofill_file_location"]), cwd=abspath(config["leyline_autofill_file_location"] + "/.."))
 
-def find_leylines():
-    global url_region
-    if not url_region in leyline_screenshot_list:
-        leyline_screenshot_list[url_region] = []
-    leyline_screenshot_list[url_region].append(gui.screenshot())
+def find_template():
+    global current_region
+    if not current_region in screenshot_list:
+        screenshot_list[current_region] = []
+    screenshot_list[current_region].append(gui.screenshot())
     play("./shoot.wav")
 
 config = read_config()
-setup_outcrop_finders()
-setup_leyline_finders()
+setup_template_finders()
 sheet = connect_to_sheets()
 
 play("./sounds/M.wav")
 
-keyboard.add_hotkey('num 2', calc)
-keyboard.add_hotkey('num 5', find_outcrops)
-keyboard.add_hotkey('num 4', find_leylines)
-keyboard.add_hotkey('num 6', switch_nation)
-keyboard.wait('num 9') 
+keyboard.add_hotkey(KEYS['num 2'], calc)
+keyboard.add_hotkey(KEYS['num 5'], find_template)
+keyboard.add_hotkey(KEYS['num 6'], switch_nation)
+keyboard.wait(KEYS['num 9']) 
